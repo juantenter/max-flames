@@ -1,0 +1,153 @@
+name: Build MAX FLAMES APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    env:
+      BUILDOZER_WARN_ON_ROOT: "0"
+      # Keep Buildozer's SDK/NDK downloads and p4a dists inside the workspace so they can be cached
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate buildozer.spec
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Shallowest buildozer.spec in the repo, ignoring build output folders
+          SPEC=$(find . -name buildozer.spec \
+                   -not -path "*/.buildozer/*" -not -path "*/node_modules/*" \
+                 | awk '{print gsub("/","/"), $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$SPEC" ]; then
+            echo "::error::No buildozer.spec found anywhere in the repository."
+            exit 1
+          fi
+          SPEC_DIR=$(dirname "$SPEC")
+          echo "Using spec: $SPEC"
+          echo "SPEC_DIR=$SPEC_DIR" >> "$GITHUB_ENV"
+          echo "spec_dir=$SPEC_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate buildozer.spec and app sources
+        shell: bash
+        working-directory: ${{ env.SPEC_DIR }}
+        run: |
+          set -euo pipefail
+          echo "----- buildozer.spec (non-comment lines) -----"
+          grep -vE '^\s*(#|$)' buildozer.spec || true
+          echo "-----------------------------------------------"
+
+          SRC=$(grep -E '^\s*source\.dir\s*=' buildozer.spec | head -n1 | cut -d= -f2- | xargs || true)
+          SRC=${SRC:-.}
+          echo "source.dir = $SRC"
+
+          if [ ! -d "$SRC" ]; then
+            echo "::error::source.dir '$SRC' does not exist relative to $(pwd). Fix source.dir in buildozer.spec."
+            exit 1
+          fi
+          if [ ! -f "$SRC/main.py" ]; then
+            echo "::error::'$SRC/main.py' not found. Kivy/p4a requires main.py in source.dir. Existing .py files:"
+            find "$SRC" -maxdepth 2 -name '*.py' | head -n 20
+            exit 1
+          fi
+
+          # Warn if asset extensions used in the repo are not packaged
+          INC=$(grep -E '^\s*source\.include_exts\s*=' buildozer.spec | head -n1 | cut -d= -f2- || true)
+          for ext in $(find "$SRC" -type f -not -path '*/.buildozer/*' -not -path '*/bin/*' -not -path '*/.git/*' \
+                         | sed -n 's/.*\.\([A-Za-z0-9]\{1,5\}\)$/\L\1/p' | sort -u); do
+            case "$ext" in
+              py|pyc|md|txt|yml|yaml|spec|gitignore) continue ;;
+            esac
+            if ! echo ",$INC," | tr -d ' ' | grep -qi ",$ext,"; then
+              echo "::warning::Files with extension '.$ext' exist in source.dir but are NOT in source.include_exts; they will be left out of the APK."
+            fi
+          done
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git zip unzip curl wget ccache patch \
+            autoconf automake libtool libtool-bin pkg-config m4 \
+            build-essential cmake \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            libffi-dev libssl-dev libltdl-dev \
+            libsqlite3-dev libbz2-dev liblzma-dev libreadline-dev
+
+      - name: Install Python build tooling
+        run: |
+          python -m pip install --upgrade pip setuptools wheel virtualenv
+          python -m pip install "cython==0.29.36" "buildozer==1.5.0" python-for-android
+
+      - name: Cache Buildozer (Android SDK/NDK and p4a build)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            ${{ env.SPEC_DIR }}/.buildozer
+          key: buildozer-${{ runner.os }}-${{ hashFiles('**/buildozer.spec') }}
+          restore-keys: |
+            buildozer-${{ runner.os }}-
+
+      - name: Make the build non-interactive (CI-only spec tweaks, not committed)
+        working-directory: ${{ env.SPEC_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Accept Android SDK licences automatically (required for unattended builds)
+          if grep -qE '^\s*#?\s*android\.accept_sdk_license' buildozer.spec; then
+            sed -i -E 's|^\s*#?\s*android\.accept_sdk_license\s*=.*|android.accept_sdk_license = True|' buildozer.spec
+          else
+            sed -i '0,/^\[app\]/s//[app]\nandroid.accept_sdk_license = True/' buildozer.spec
+          fi
+          grep -n 'accept_sdk_license' buildozer.spec
+
+      - name: Build debug APK
+        working-directory: ${{ env.SPEC_DIR }}
+        run: buildozer -v android debug
+
+      - name: Locate generated APK
+        id: apk
+        shell: bash
+        working-directory: ${{ env.SPEC_DIR }}
+        run: |
+          set -euo pipefail
+          ls -lh bin/ || true
+          APK=$(ls bin/*.apk 2>/dev/null | head -n1 || true)
+          if [ -z "$APK" ]; then
+            echo "::error::Build finished but no .apk was produced in $(pwd)/bin"
+            exit 1
+          fi
+          echo "Built: $APK"
+          echo "path=${SPEC_DIR}/bin/*.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAX-FLAMES-APK
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 30
