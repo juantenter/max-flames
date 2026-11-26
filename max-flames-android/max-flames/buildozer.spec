@@ -12,12 +12,10 @@ orientation = portrait
 fullscreen = 0
 android.api = 36
 android.minapi = 24
-android.ndk = 28c
 android.archs = arm64-v8a, armeabi-v7a
 android.accept_sdk_license = True
 android.allow_backup = False
 android.enable_androidx = True
-android.release_artifact = aab
 icon.filename = assets/app_icon.png
 android.permissions =
 
